@@ -49,11 +49,7 @@ extern "C" {
 #define BQ_FAULT_REPORTING_DEFAULT  1       /**< Default fault reporting state (1=enabled, 0=disabled) */
 
 /* BQ76952 Power Mode Configuration ------------------------------------------*/
-#define BQ_DEFAULT_POWER_MODE       BQ_MODE_SLEEP  /**< Default power mode at startup */
-#define BQ_NORMAL_READ_INTERVAL_MS  500     /**< Cell voltage read interval in NORMAL mode (ms) */
-#define BQ_NORMAL_CAN_INTERVAL_MS   500     /**< CAN reporting interval in NORMAL mode (ms) */
-#define BQ_SLEEP_READ_INTERVAL_MS   2000    /**< Cell voltage read interval in SLEEP mode (ms) */
-#define BQ_SLEEP_CAN_INTERVAL_MS    2000    /**< CAN reporting interval in SLEEP mode (ms) */
+#define BQ_DEFAULT_POWER_MODE       BQ_MODE_NORMAL  /**< Default power mode at startup */
 
 /* Voltage Limits (in millivolts) */
 #define CELL_VOLTAGE_MIN_MV         2500    /**< Minimum safe cell voltage (2.5V) */
@@ -230,12 +226,9 @@ HAL_StatusTypeDef BQ_WakeChips(void);
 HAL_StatusTypeDef BQ_WakeChipsRTOS(void);
 
 /**
-  * @brief  Set BQ76952 power mode for both chips (NORMAL or SLEEP)
-  * @param  mode: Desired power mode (BQ_MODE_NORMAL or BQ_MODE_SLEEP)
-  * @retval HAL_StatusTypeDef: HAL_OK on success, HAL_ERROR if either chip fails
-  * @note   Sends SLEEP_ENABLE or SLEEP_DISABLE to both BMS1 and BMS2.
-  *         If the second chip fails, the first chip is rolled back.
-  *         Both chips are always kept in the same mode.
+  * @brief  Disable sleep mode on both BQ76952 chips.
+  * @param  mode: BQ_MODE_NORMAL is the only supported request.
+  * @retval HAL_StatusTypeDef: HAL_OK on success or an error status on failure.
   */
 HAL_StatusTypeDef BQ_SetPowerMode(BQ_PowerMode_t mode);
 

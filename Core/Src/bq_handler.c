@@ -76,6 +76,16 @@ static uint16_t g_cell_voltage_max_mv = CELL_VOLTAGE_MAX_MV;  // Max cell voltag
 static BQ_PowerMode_t g_bq_power_mode = BQ_DEFAULT_POWER_MODE;
 static osMutexId_t power_mode_mutex = NULL;
 
+#define BQ_POWER_CONFIG_FASTADC (1U << 6)
+#define BQ_POWER_CONFIG_SLEEP (1U << 8)
+#define BQ_ALARM_ADSCAN (1U << 1)
+#define BQ_ADSCAN_CHECK_INTERVAL_MS 1000U
+#define BQ_ALARM_FULLSCAN (1U << 7)
+#define BQ_BATTERY_STATUS_CFGUPDATE (1U << 0)
+
+static HAL_StatusTypeDef BQ_ConfigureVoltageScanning(I2C_HandleTypeDef *hi2c, uint8_t device_addr,
+                                                    osMutexId_t mutex);
+
 /* Private function prototypes -----------------------------------------------*/
 static HAL_StatusTypeDef BQ76952_ReadRegister16(I2C_HandleTypeDef *hi2c, uint8_t device_addr, 
                                                  uint16_t reg_addr, uint16_t *value);
@@ -211,6 +221,57 @@ uint8_t BQ_GetFaultReportingEnabled(void)
 
 /* Function Implementations --------------------------------------------------*/
 
+/* Called with the chip's I2C mutex held. */
+static HAL_StatusTypeDef BQ_CheckAdcScanConfig(I2C_HandleTypeDef *hi2c, uint8_t device_addr,
+                                              bool *configured)
+{
+    uint16_t alarm_enable;
+    uint16_t battery_status;
+    *configured = false;
+
+    HAL_StatusTypeDef status = BQ76952_ReadRegister16(hi2c, device_addr, AlarmEnable, &alarm_enable);
+    if (status == HAL_OK) {
+        status = BQ76952_ReadRegister16(hi2c, device_addr, BatteryStatus, &battery_status);
+    }
+    if (status == HAL_OK) {
+        *configured = (alarm_enable & BQ_ALARM_ADSCAN) != 0U &&
+                      (battery_status & (BQ_BATTERY_STATUS_CFGUPDATE | BQ_BATT_STATUS_SLEEP_BIT)) == 0U;
+    }
+
+    return status;
+}
+
+/* Poll Alarm Status and acknowledge only ADSCAN, which is write-one-to-clear. */
+static HAL_StatusTypeDef BQ_PollAdcScan(I2C_HandleTypeDef *hi2c, uint8_t device_addr,
+                                       osMutexId_t mutex, bool check_config,
+                                       bool *configured, bool *scan_ready)
+{
+    uint16_t alarms;
+    *scan_ready = false;
+
+    if (osMutexAcquire(mutex, I2C_TIMEOUT_MS) != osOK) {
+        return HAL_ERROR;
+    }
+
+    HAL_StatusTypeDef status = BQ76952_ReadRegister16(hi2c, device_addr, AlarmStatus, &alarms);
+    if (status == HAL_OK && (alarms & BQ_ALARM_ADSCAN) != 0U) {
+        uint8_t clear_adscan[] = {AlarmStatus, (uint8_t)BQ_ALARM_ADSCAN, 0U};
+        status = HAL_I2C_Master_Transmit(hi2c, device_addr << 1, clear_adscan,
+                                         sizeof(clear_adscan), I2C_TIMEOUT_MS);
+        *scan_ready = (status == HAL_OK);
+    }
+
+    if (status == HAL_OK && !*scan_ready && check_config) {
+        status = BQ_CheckAdcScanConfig(hi2c, device_addr, configured);
+    }
+    if (status != HAL_OK) {
+        I2C_RecoverBus(hi2c);
+    }
+
+    osMutexRelease(mutex);
+    return status;
+}
+
 /**
   * @brief  Cell voltage monitoring task (RTOS task function)
   * @param  argument: Not used
@@ -219,9 +280,9 @@ uint8_t BQ_GetFaultReportingEnabled(void)
 void BQ_MonitorTask(void *argument)
 {
     HAL_StatusTypeDef status;
-    uint32_t last_read_tick = 0;
-    uint32_t last_can_tick = 0;
+    bool scan_configured = false;
     uint32_t last_internal_temp_tick = 0;
+    uint32_t last_scan_check_tick;
     uint32_t current_tick;
     
     // Create mutex for thread-safe data access
@@ -241,9 +302,8 @@ void BQ_MonitorTask(void *argument)
     osDelay(500);
     
     // Initialize timestamps
-    last_read_tick = osKernelGetTickCount();
-    last_can_tick = osKernelGetTickCount();
     last_internal_temp_tick = osKernelGetTickCount();
+    last_scan_check_tick = last_internal_temp_tick;
     
     /* Infinite loop */
     for(;;)
@@ -253,17 +313,24 @@ void BQ_MonitorTask(void *argument)
         // Watchdog heartbeat
         Watchdog_Heartbeat(WD_TASK_BMS1);
 
-        // Select intervals based on current power mode
-        BQ_PowerMode_t current_mode = BQ_GetPowerMode();
-        uint32_t read_interval = (current_mode == BQ_MODE_SLEEP) ? BQ_SLEEP_READ_INTERVAL_MS : BQ_NORMAL_READ_INTERVAL_MS;
-        uint32_t can_interval  = (current_mode == BQ_MODE_SLEEP) ? BQ_SLEEP_CAN_INTERVAL_MS  : BQ_NORMAL_CAN_INTERVAL_MS;
-        
-        // Read cell voltages at mode-dependent interval
-        if ((current_tick - last_read_tick) >= read_interval) {
-            
-            // Read BMS1 (cells 1-9 on I2C1)
-            status = BQ_ReadBMS1(&voltage_data_bms1);
-            
+        bool scan_ready = false;
+        if (scan_configured) {
+            bool check_config = (current_tick - last_scan_check_tick) >= BQ_ADSCAN_CHECK_INTERVAL_MS;
+            status = BQ_PollAdcScan(&hi2c1, BQ76952_I2C_ADDR_BMS1, I2C1Handle,
+                                    check_config, &scan_configured, &scan_ready);
+            if (scan_ready || check_config) {
+                last_scan_check_tick = current_tick;
+            }
+        } else {
+            status = BQ_ConfigureVoltageScanning(&hi2c1, BQ76952_I2C_ADDR_BMS1, I2C1Handle);
+            scan_configured = (status == HAL_OK);
+        }
+
+        if (status != HAL_OK || scan_ready) {
+            if (scan_ready) {
+                status = BQ_ReadBMS1(&voltage_data_bms1);
+            }
+
             if (status != HAL_OK) {
                 // Set I2C error flags (only if fault reporting is enabled)
                 if (g_fault_reporting_enabled) {
@@ -301,9 +368,18 @@ void BQ_MonitorTask(void *argument)
                 }
             }
             
-            last_read_tick = current_tick;
         }
         
+        if (scan_ready && status == HAL_OK) {
+            BQ_SendCANMessage(&voltage_data_bms1);
+
+            // Update BMS1 chip data (stack voltage, alarm status)
+            BQ_UpdateChipData(&hi2c1, BQ76952_I2C_ADDR_BMS1, &g_bms1_stack_voltage, &g_bms1_alarm_status);
+
+            // Send combined chip status for both BMS1 and BMS2
+            BQ_SendCombinedChipStatus();
+        }
+
         // Read BMS1 internal temperature every 5 seconds
         if ((current_tick - last_internal_temp_tick) >= 5000) {
             int16_t int_temp = 0;
@@ -320,21 +396,6 @@ void BQ_MonitorTask(void *argument)
                 g_bms1_internal_temp = int_temp - 2732;
             }
             last_internal_temp_tick = current_tick;
-        }
-        
-        // Send CAN messages at mode-dependent interval
-        if ((current_tick - last_can_tick) >= can_interval) {
-            // Send voltage data via CAN (send even if invalid for debugging)
-            // When I2C fails, the voltages will be 0 or old data
-            BQ_SendCANMessage(&voltage_data_bms1);
-            
-            // Update BMS1 chip data (stack voltage, alarm status)
-            BQ_UpdateChipData(&hi2c1, BQ76952_I2C_ADDR_BMS1, &g_bms1_stack_voltage, &g_bms1_alarm_status);
-            
-            // Send combined chip status for both BMS1 and BMS2
-            BQ_SendCombinedChipStatus();
-            
-            last_can_tick = current_tick;
         }
         
         // Task delay (10ms)
@@ -735,9 +796,9 @@ void BQ_CheckLimits(BQ_Data_t *data)
 void BQ_MonitorTask_BMS2(void *argument)
 {
     HAL_StatusTypeDef status;
-    uint32_t last_read_tick = 0;
-    uint32_t last_can_tick = 0;
+    bool scan_configured = false;
     uint32_t last_internal_temp_tick = 0;
+    uint32_t last_scan_check_tick;
     uint32_t current_tick;
     
     // Create mutex for thread-safe data access
@@ -772,9 +833,8 @@ void BQ_MonitorTask_BMS2(void *argument)
     }
     
     // Initialize timestamps
-    last_read_tick = osKernelGetTickCount();
-    last_can_tick = osKernelGetTickCount();
     last_internal_temp_tick = osKernelGetTickCount();
+    last_scan_check_tick = last_internal_temp_tick;
     
     /* Infinite loop */
     for(;;)
@@ -784,17 +844,24 @@ void BQ_MonitorTask_BMS2(void *argument)
         // Watchdog heartbeat
         Watchdog_Heartbeat(WD_TASK_BMS2);
 
-        // Select intervals based on current power mode
-        BQ_PowerMode_t current_mode = BQ_GetPowerMode();
-        uint32_t read_interval = (current_mode == BQ_MODE_SLEEP) ? BQ_SLEEP_READ_INTERVAL_MS : BQ_NORMAL_READ_INTERVAL_MS;
-        uint32_t can_interval  = (current_mode == BQ_MODE_SLEEP) ? BQ_SLEEP_CAN_INTERVAL_MS  : BQ_NORMAL_CAN_INTERVAL_MS;
-        
-        // Read cell voltages at mode-dependent interval
-        if ((current_tick - last_read_tick) >= read_interval) {
-            
-            // Read BMS2 (cells 10-18 on I2C3)
-            status = BQ_ReadBMS2(&voltage_data_bms2);
-            
+        bool scan_ready = false;
+        if (scan_configured) {
+            bool check_config = (current_tick - last_scan_check_tick) >= BQ_ADSCAN_CHECK_INTERVAL_MS;
+            status = BQ_PollAdcScan(&hi2c3, BQ76952_I2C_ADDR_BMS2, I2C3Handle,
+                                    check_config, &scan_configured, &scan_ready);
+            if (scan_ready || check_config) {
+                last_scan_check_tick = current_tick;
+            }
+        } else {
+            status = BQ_ConfigureVoltageScanning(&hi2c3, BQ76952_I2C_ADDR_BMS2, I2C3Handle);
+            scan_configured = (status == HAL_OK);
+        }
+
+        if (status != HAL_OK || scan_ready) {
+            if (scan_ready) {
+                status = BQ_ReadBMS2(&voltage_data_bms2);
+            }
+
             if (status != HAL_OK) {
                 // Set I2C error flags (only if fault reporting is enabled)
                 if (g_fault_reporting_enabled) {
@@ -832,9 +899,16 @@ void BQ_MonitorTask_BMS2(void *argument)
                 }
             }
             
-            last_read_tick = current_tick;
         }
         
+        if (scan_ready && status == HAL_OK) {
+            BQ_SendCANMessage_BMS2(&voltage_data_bms2);
+
+            // Update BMS2 chip data (stack voltage, alarm status)
+            // Combined status message is sent by BMS1 task
+            BQ_UpdateChipData(&hi2c3, BQ76952_I2C_ADDR_BMS2, &g_bms2_stack_voltage, &g_bms2_alarm_status);
+        }
+
         // Read BMS2 internal temperature every 5 seconds
         if ((current_tick - last_internal_temp_tick) >= 5000) {
             int16_t int_temp = 0;
@@ -851,19 +925,6 @@ void BQ_MonitorTask_BMS2(void *argument)
                 g_bms2_internal_temp = int_temp - 2732;
             }
             last_internal_temp_tick = current_tick;
-        }
-        
-        // Send CAN messages at mode-dependent interval
-        if ((current_tick - last_can_tick) >= can_interval) {
-            // Send voltage data via CAN (send even if invalid for debugging)
-            // When I2C fails, the voltages will be 0 or old data
-            BQ_SendCANMessage_BMS2(&voltage_data_bms2);
-            
-            // Update BMS2 chip data (stack voltage, alarm status)
-            // Combined status message is sent by BMS1 task
-            BQ_UpdateChipData(&hi2c3, BQ76952_I2C_ADDR_BMS2, &g_bms2_stack_voltage, &g_bms2_alarm_status);
-            
-            last_can_tick = current_tick;
         }
         
         // Task delay (10ms)
@@ -1281,7 +1342,11 @@ HAL_StatusTypeDef BQ_ResetChips(void)
     // Brief delay to allow chips to complete reset sequence
     osDelay(100);
     
-    return HAL_OK;
+    HAL_StatusTypeDef bms1_status =
+        BQ_ConfigureVoltageScanning(&hi2c1, BQ76952_I2C_ADDR_BMS1, I2C1Handle);
+    HAL_StatusTypeDef bms2_status =
+        BQ_ConfigureVoltageScanning(&hi2c3, BQ76952_I2C_ADDR_BMS2, I2C3Handle);
+    return bms1_status != HAL_OK ? bms1_status : bms2_status;
 }
 
 /**
@@ -1368,76 +1433,13 @@ HAL_StatusTypeDef BQ_WakeChipsRTOS(void)
     return status;
 }
 
-/**
-  * @brief  Set BQ76952 power mode for both chips (NORMAL or SLEEP)
-  * @param  mode: Desired power mode (BQ_MODE_NORMAL or BQ_MODE_SLEEP)
-  * @retval HAL_StatusTypeDef: HAL_OK on success, HAL_ERROR if either chip fails
-  * @note   Sends SLEEP_ENABLE or SLEEP_DISABLE to both BMS1 and BMS2.
-  *         If the second chip fails, the first chip is rolled back.
-  */
 HAL_StatusTypeDef BQ_SetPowerMode(BQ_PowerMode_t mode)
 {
-    HAL_StatusTypeDef status;
-    uint16_t subcmd = (mode == BQ_MODE_SLEEP) ? SLEEP_ENABLE : SLEEP_DISABLE;
-    uint16_t rollback_subcmd = (mode == BQ_MODE_SLEEP) ? SLEEP_DISABLE : SLEEP_ENABLE;
-
-    // Send to BMS1
-    if (I2C1Handle != NULL) {
-        if (osMutexAcquire(I2C1Handle, I2C_TIMEOUT_MS) != osOK) {
-            return HAL_ERROR;
-        }
-    }
-    status = BQ76952_SendSubcommand(&hi2c1, BQ76952_I2C_ADDR_BMS1, subcmd);
-    if (I2C1Handle != NULL) {
-        osMutexRelease(I2C1Handle);
-    }
-    if (status != HAL_OK) {
-        return status;
+    if (mode != BQ_MODE_NORMAL) {
+        return HAL_ERROR;
     }
 
-    osDelay(2);
-
-    // Send to BMS2
-    if (I2C3Handle != NULL) {
-        if (osMutexAcquire(I2C3Handle, I2C_TIMEOUT_MS) != osOK) {
-            // Roll back BMS1
-            if (I2C1Handle != NULL) {
-                osMutexAcquire(I2C1Handle, I2C_TIMEOUT_MS);
-            }
-            BQ76952_SendSubcommand(&hi2c1, BQ76952_I2C_ADDR_BMS1, rollback_subcmd);
-            if (I2C1Handle != NULL) {
-                osMutexRelease(I2C1Handle);
-            }
-            return HAL_ERROR;
-        }
-    }
-    status = BQ76952_SendSubcommand(&hi2c3, BQ76952_I2C_ADDR_BMS2, subcmd);
-    if (I2C3Handle != NULL) {
-        osMutexRelease(I2C3Handle);
-    }
-
-    if (status != HAL_OK) {
-        // Roll back BMS1
-        if (I2C1Handle != NULL) {
-            osMutexAcquire(I2C1Handle, I2C_TIMEOUT_MS);
-        }
-        BQ76952_SendSubcommand(&hi2c1, BQ76952_I2C_ADDR_BMS1, rollback_subcmd);
-        if (I2C1Handle != NULL) {
-            osMutexRelease(I2C1Handle);
-        }
-        return status;
-    }
-
-    // Update cached mode
-    if (power_mode_mutex != NULL) {
-        osMutexAcquire(power_mode_mutex, osWaitForever);
-    }
-    g_bq_power_mode = mode;
-    if (power_mode_mutex != NULL) {
-        osMutexRelease(power_mode_mutex);
-    }
-
-    return HAL_OK;
+    return BQ_WakeChipsRTOS();
 }
 
 /**
@@ -1805,6 +1807,65 @@ static HAL_StatusTypeDef BQ76952_WriteDataMemoryWord(I2C_HandleTypeDef *hi2c, ui
     return status;
 }
 
+/* Configure the ADC and load ADSCAN into Alarm Enable on CONFIG_UPDATE exit. */
+static HAL_StatusTypeDef BQ_ConfigureVoltageScanning(I2C_HandleTypeDef *hi2c, uint8_t device_addr,
+                                                    osMutexId_t mutex)
+{
+    uint16_t battery_status;
+    uint16_t power_config;
+    uint16_t alarm_mask;
+
+    if (osMutexAcquire(mutex, I2C_TIMEOUT_MS) != osOK) {
+        return HAL_ERROR;
+    }
+
+    HAL_StatusTypeDef status = BQ76952_SendSubcommand(hi2c, device_addr, SET_CFGUPDATE);
+    if (status == HAL_OK) {
+        osDelay(10);
+        status = BQ76952_ReadRegister16(hi2c, device_addr, BatteryStatus, &battery_status);
+        if (status == HAL_OK && (battery_status & BQ_BATTERY_STATUS_CFGUPDATE) == 0U) {
+            status = HAL_ERROR;
+        }
+        if (status == HAL_OK) {
+            status = BQ76952_ReadSubcommand(hi2c, device_addr, PowerConfig, &power_config);
+        }
+        if (status == HAL_OK) {
+            power_config |= BQ_POWER_CONFIG_FASTADC;
+            power_config &= (uint16_t)~BQ_POWER_CONFIG_SLEEP;
+            status = BQ76952_WriteDataMemoryWord(hi2c, device_addr, PowerConfig, power_config);
+        }
+        if (status == HAL_OK) {
+            status = BQ76952_ReadSubcommand(hi2c, device_addr, DefaultAlarmMask, &alarm_mask);
+        }
+        if (status == HAL_OK) {
+            alarm_mask &= (uint16_t)~BQ_ALARM_FULLSCAN;
+            alarm_mask |= BQ_ALARM_ADSCAN;
+            status = BQ76952_WriteDataMemoryWord(hi2c, device_addr, DefaultAlarmMask, alarm_mask);
+        }
+
+        HAL_StatusTypeDef exit_status = BQ76952_SendSubcommand(hi2c, device_addr, EXIT_CFGUPDATE);
+        osDelay(10);
+        if (status == HAL_OK) {
+            status = exit_status;
+        }
+    }
+
+    if (status == HAL_OK) {
+        bool configured;
+        status = BQ_CheckAdcScanConfig(hi2c, device_addr, &configured);
+        if (status == HAL_OK && !configured) {
+            status = HAL_ERROR;
+        }
+    }
+    if (status != HAL_OK && (HAL_I2C_GetError(hi2c) != HAL_I2C_ERROR_NONE ||
+                             HAL_I2C_GetState(hi2c) != HAL_I2C_STATE_READY)) {
+        I2C_RecoverBus(hi2c);
+    }
+
+    osMutexRelease(mutex);
+    return status;
+}
+
 /**
   * @brief  Configure CB_LOOP_SLOW for maximum balancing current
   * @param  hi2c: I2C handle (hi2c1 for BMS1, hi2c3 for BMS2)
@@ -1815,7 +1876,7 @@ static HAL_StatusTypeDef BQ76952_WriteDataMemoryWord(I2C_HandleTypeDef *hi2c, ui
   *         scan loop while balancing is active.
   *         Power Config register (0x9234):
   *           Bits 5-4: CB_LOOP_SLOW (0=full, 1=half, 2=quarter, 3=eighth)
-  *         Default value is 0x2982, we set to 0x29B2 (bits 5-4 = 11)
+  *         Preserves FASTADC and the other Power Config bits.
   *         Requires entering CONFIG_UPDATE mode.
   */
 HAL_StatusTypeDef BQ_ConfigureBalancingSpeed(I2C_HandleTypeDef *hi2c, uint8_t device_addr)
@@ -1837,14 +1898,13 @@ HAL_StatusTypeDef BQ_ConfigureBalancingSpeed(I2C_HandleTypeDef *hi2c, uint8_t de
     // Wait for CONFIG_UPDATE mode to be active (10ms recommended)
     osDelay(10);
     
-    // Step 2: Write Power Config (0x9234) with CB_LOOP_SLOW = 3 (bits 5-4)
-    // Power Config is a 16-bit register (H2 type)
-    // Default value: 0x2982
-    // We set CB_LOOP_SLOW bits [5:4] = 11 (3 = eighth speed)
-    // New value: 0x2982 | (3 << 4) = 0x2982 | 0x0030 = 0x29B2
-    uint16_t power_config = 0x29B2;  // Default with CB_LOOP_SLOW = 3
-    
-    status = BQ76952_WriteDataMemoryWord(hi2c, device_addr, PowerConfig, power_config);
+    // Set both CB_LOOP_SLOW bits while preserving the existing Power Config.
+    uint16_t power_config;
+    status = BQ76952_ReadSubcommand(hi2c, device_addr, PowerConfig, &power_config);
+    if (status == HAL_OK) {
+        status = BQ76952_WriteDataMemoryWord(hi2c, device_addr, PowerConfig,
+                                              power_config | (3U << 4));
+    }
     if (status != HAL_OK) {
         // Try to exit CONFIG_UPDATE mode anyway
         BQ76952_SendSubcommand(hi2c, device_addr, EXIT_CFGUPDATE);

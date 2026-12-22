@@ -471,16 +471,10 @@ void Config_ProcessCANCommand(uint8_t *data, uint8_t length)
                     param_value = BQ_GetMaxVoltage() / 100;  // Return as value*100=mV
                     break;
                 case CONFIG_PARAM_BQ_NORMAL_READ_INT:
-                    param_value = BQ_NORMAL_READ_INTERVAL_MS;
-                    break;
                 case CONFIG_PARAM_BQ_NORMAL_CAN_INT:
-                    param_value = BQ_NORMAL_CAN_INTERVAL_MS;
-                    break;
                 case CONFIG_PARAM_BQ_SLEEP_READ_INT:
-                    param_value = BQ_SLEEP_READ_INTERVAL_MS;
-                    break;
                 case CONFIG_PARAM_BQ_SLEEP_CAN_INT:
-                    param_value = BQ_SLEEP_CAN_INTERVAL_MS;
+                    param_value = 0;  // Scan-driven sampling and reporting have no fixed period.
                     break;
                 case CONFIG_PARAM_I2C_TIMEOUT:
                     param_value = I2C_TIMEOUT_MS;
@@ -577,21 +571,14 @@ void Config_ProcessCANCommand(uint8_t *data, uint8_t length)
             
         case CONFIG_CMD_SET_BQ_MODE:
         {
-            // Set BQ76952 power mode: 0x00 = NORMAL, 0x01 = SLEEP
-            BQ_PowerMode_t requested_mode;
-            if (value == 0x00) {
-                requested_mode = BQ_MODE_NORMAL;
-            } else if (value == 0x01) {
-                requested_mode = BQ_MODE_SLEEP;
-            } else {
-                // Invalid mode value
+            if (value != BQ_MODE_NORMAL) {
                 ack_data[0] = command;
                 ack_data[1] = CONFIG_STATUS_FAIL;
                 CAN_SendMessage(CAN_CONFIG_ACK_ID, ack_data, 8, 1);
                 break;
             }
 
-            // Apply the power mode to both chips
+            BQ_PowerMode_t requested_mode = BQ_MODE_NORMAL;
             HAL_StatusTypeDef set_status = BQ_SetPowerMode(requested_mode);
 
             // Allow chips time to transition
